@@ -605,20 +605,28 @@ public class OpenSSLUtils {
             data = [UInt8](repeating: 0, count: Int(nrBytes))
             _ = BN_bn2bin(dhPubKey, &data)
         } else if v == EVP_PKEY_EC {
-            
-            guard let ec = EVP_PKEY_get0_EC_KEY(key),
+            // Try modern OSSL_PARAM API first (works in OpenSSL 3.x even when
+            // EVP_PKEY_get0_EC_KEY fails for provider-backed keys with custom groups)
+            var pubLen: Int = 0
+            if EVP_PKEY_get_octet_string_param(key, "pub", nil, 0, &pubLen) == 1 && pubLen > 0 {
+                data = [UInt8](repeating: 0, count: pubLen)
+                guard EVP_PKEY_get_octet_string_param(key, "pub", &data, pubLen, &pubLen) == 1 else {
+                    return nil
+                }
+            } else if let ec = EVP_PKEY_get0_EC_KEY(key),
                 let ec_pub = EC_KEY_get0_public_key(ec),
-                let ec_group = EC_KEY_get0_group(ec) else {
+                let ec_group = EC_KEY_get0_group(ec) {
+                // Legacy fallback for older OpenSSL versions
+                let form = EC_KEY_get_conv_form(ec)
+                let len = EC_POINT_point2oct(ec_group, ec_pub, form, nil, 0, nil)
+                if len == 0 {
+                    return nil
+                }
+                data = [UInt8](repeating: 0, count: Int(len))
+                _ = EC_POINT_point2oct(ec_group, ec_pub, form, &data, len, nil)
+            } else {
                 return nil
             }
-            
-            let form = EC_KEY_get_conv_form(ec)
-            let len = EC_POINT_point2oct(ec_group, ec_pub, form, nil, 0, nil)
-            data = [UInt8](repeating: 0, count: Int(len))
-            if len == 0 {
-                return nil
-            }
-            _ = EC_POINT_point2oct(ec_group, ec_pub, form, &data, len, nil)
         }
         
         return data

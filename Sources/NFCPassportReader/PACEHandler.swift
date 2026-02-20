@@ -60,6 +60,11 @@ public class PACEHandler {
     private var cipherAlg : String = ""
     private var digestAlg : String = ""
     private var keyLength : Int = -1
+
+    // The mapped EC_GROUP with custom generator from PACE step 2.
+    // Stored here because OpenSSL 3.x cannot round-trip EC_KEYs with custom
+    // generators through EVP_PKEY (EVP_PKEY_get0/1_EC_KEY returns nil).
+    private var mappedECGroup: OpaquePointer? = nil
     
     public init(cardAccess : CardAccess, tagReader: TagReader) throws {
         self.tagReader = tagReader
@@ -116,6 +121,13 @@ public class PACEHandler {
 
         let (encKey, macKey) = try await self.doStep4KeyAgreement( pcdKeyPair: ephemeralKeyPair, passportPublicKey: passportPublicKey)
         try self.paceCompleted( ksEnc: encKey, ksMac: macKey )
+
+        // Clean up the mapped EC group
+        if let group = self.mappedECGroup {
+            EC_GROUP_free(group)
+            self.mappedECGroup = nil
+        }
+
         Logger.pace.debug("PACE SUCCESSFUL" )
     }
     
@@ -253,25 +265,23 @@ public class PACEHandler {
     func doStep3KeyExchange(ephemeralParams: OpaquePointer) async throws -> (OpaquePointer, OpaquePointer) {
         Logger.pace.debug( "Doing PACE Step3 - Key Exchange")
 
-        // Create a new EC_KEY with the same group
+        // Use the mapped EC_GROUP stored in step 2 directly, bypassing
+        // EVP_PKEY_get0/1_EC_KEY which returns nil in OpenSSL 3.x for
+        // EC_KEYs with custom generators (PACE mapped points).
+        guard let group = self.mappedECGroup else {
+            throw NFCPassportReaderError.PACEError( "Step3 KeyEx", "No mapped EC group available" )
+        }
+
+        // Create a new EC_KEY on the mapped group and generate a key pair
         guard let ephEcKey = EC_KEY_new() else {
             throw NFCPassportReaderError.PACEError( "Step3 KeyEx", "Failed to create EC key" )
         }
         defer { EC_KEY_free(ephEcKey) }
 
-        // Use EVP_PKEY_get1_EC_KEY (not get0) for OpenSSL 3.x compatibility:
-        // get1 returns an owned copy that works reliably with provider-backed keys.
-        guard let ecParams = EVP_PKEY_get1_EC_KEY(ephemeralParams) else {
-            Logger.pace.error( "Failed to get EC key from ephemeral params")
-            throw NFCPassportReaderError.PACEError( "Step3 KeyEx", "Failed to get EC key from ephemeral params" )
-        }
-        defer { EC_KEY_free(ecParams) }
-
-        guard let group = EC_KEY_get0_group(ecParams),
-            EC_KEY_set_group(ephEcKey, group) == 1,
-            EC_KEY_generate_key(ephEcKey) == 1 else {
-                Logger.pace.error( "Failed to generate EC key")
-                throw NFCPassportReaderError.PACEError( "Step3 KeyEx", "Failed to generate EC key" )
+        guard EC_KEY_set_group(ephEcKey, group) == 1,
+              EC_KEY_generate_key(ephEcKey) == 1 else {
+            Logger.pace.error( "Failed to generate EC key")
+            throw NFCPassportReaderError.PACEError( "Step3 KeyEx", "Failed to generate EC key" )
         }
 
         // Wrap the EC_KEY into an EVP_PKEY
@@ -284,12 +294,19 @@ public class PACEHandler {
         guard EVP_PKEY_set1_EC_KEY(ephemeralKeyPair, ephEcKey) == 1 else {
             throw NFCPassportReaderError.PACEError( "Step3 KeyEx", "Failed to set ephemeral key pair private key" )
         }
-        
+
         Logger.pace.debug( "Generated Ephemeral key pair")
 
-        guard let publicKey = OpenSSLUtils.getPublicKeyData( from: ephemeralKeyPair ) else {
+        // Get the public key data directly from the EC_KEY (avoids
+        // EVP_PKEY_get0_EC_KEY which fails in OpenSSL 3.x)
+        guard let ecPub = EC_KEY_get0_public_key(ephEcKey),
+              let ecGroup = EC_KEY_get0_group(ephEcKey) else {
             throw NFCPassportReaderError.PACEError( "Step3 KeyEx", "Unable to get public key from ephermeral key pair" )
         }
+        let form = EC_KEY_get_conv_form(ephEcKey)
+        let pubLen = EC_POINT_point2oct(ecGroup, ecPub, form, nil, 0, nil)
+        var publicKey = [UInt8](repeating: 0, count: Int(pubLen))
+        EC_POINT_point2oct(ecGroup, ecPub, form, &publicKey, pubLen, nil)
         Logger.pace.debug( "Ephemeral public key - \(binToHexRep(publicKey, asArray: true))")
 
         // exchange public keys
@@ -297,12 +314,38 @@ public class PACEHandler {
         let step3Data = wrapDO(b:0x83, arr:publicKey)
         let response = try await tagReader.sendGeneralAuthenticate(data:step3Data, isLast:false)
         let passportEncodedPublicKey = try? unwrapDO(tag: 0x84, wrappedData: response.data)
-        guard let passportPublicKey = OpenSSLUtils.decodePublicKeyFromBytes(pubKeyData: passportEncodedPublicKey!, params: ephemeralKeyPair) else {
+
+        // Decode the passport's public key using the stored group directly
+        // (avoids EVP_PKEY_get1_EC_KEY in decodePublicKeyFromBytes)
+        guard let passportEncodedPubKey = passportEncodedPublicKey else {
+            throw NFCPassportReaderError.PACEError( "Step3 KeyEx", "Unable to unwrap passport ephemeral key" )
+        }
+        guard let ecp = EC_POINT_new(group),
+              let passportEcKey = EC_KEY_new() else {
+            throw NFCPassportReaderError.PACEError( "Step3 KeyEx", "Unable to create EC structures for passport key" )
+        }
+        defer { EC_POINT_free(ecp); EC_KEY_free(passportEcKey) }
+
+        guard EC_POINT_oct2point(group, ecp, passportEncodedPubKey, passportEncodedPubKey.count, nil) == 1,
+              EC_KEY_set_group(passportEcKey, group) == 1,
+              EC_KEY_set_public_key(passportEcKey, ecp) == 1 else {
             throw NFCPassportReaderError.PACEError( "Step3 KeyEx", "Unable to decode passports ephemeral key" )
         }
 
-        Logger.pace.debug( "Received passports ephemeral public key - \(binToHexRep(passportEncodedPublicKey!, asArray: true))" )
-        defer { ephKeyPair = nil } // prevent free to return the value on success path
+        var passportPubKeyPtr = EVP_PKEY_new()
+        guard let passportPublicKey = passportPubKeyPtr else {
+            throw NFCPassportReaderError.PACEError( "Step3 KeyEx", "Unable to create passport public key" )
+        }
+        defer { EVP_PKEY_free(passportPubKeyPtr) }
+
+        guard EVP_PKEY_set1_EC_KEY(passportPublicKey, passportEcKey) == 1 else {
+            throw NFCPassportReaderError.PACEError( "Step3 KeyEx", "Unable to set passport public key" )
+        }
+
+        Logger.pace.debug( "Received passports ephemeral public key - \(binToHexRep(passportEncodedPubKey, asArray: true))" )
+        // Prevent the deferred frees from releasing the keys we're returning
+        ephKeyPair = nil
+        passportPubKeyPtr = nil
         return (ephemeralKeyPair, passportPublicKey)
     }
     
@@ -536,14 +579,27 @@ extension PACEHandler {
         let ephemeral_key = EC_KEY_dup(ec_mapping_key)
         defer{ EC_KEY_free(ephemeral_key) }
 
-        // Configure the EC group with the new generator and set it on the EC_KEY
-        // BEFORE associating with the EVP_PKEY. In OpenSSL 3.x, EVP_PKEY_set1_EC_KEY
-        // exports the key to a provider-backed representation; modifications to the
-        // legacy EC_KEY afterwards are not reflected, causing EVP_PKEY_get0_EC_KEY
-        // to return nil when it detects an inconsistent state.
+        // Configure the EC group with the new generator BEFORE associating
+        // with the EVP_PKEY. Use explicit curve encoding so that OpenSSL 3.x
+        // providers preserve the custom generator in their internal representation.
         guard EC_GROUP_set_generator(group, newGenerater, order, cofactor) == 1,
-              EC_GROUP_check(group, nil) == 1,
-              EC_KEY_set_group(ephemeral_key, group) == 1,
+              EC_GROUP_check(group, nil) == 1 else {
+            EVP_PKEY_free( ephemeralParams )
+            throw PACEHandlerError.ECDHKeyAgreementError( "Unable to configure new ephemeral params" )
+        }
+
+        // Force explicit curve encoding (not named curve OID) so the custom
+        // generator survives the OpenSSL 3.x provider round-trip.
+        EC_GROUP_set_asn1_flag(group, 0 /* OPENSSL_EC_EXPLICIT_CURVE */)
+
+        // Store the mapped group for direct use in step 3 and beyond,
+        // avoiding EVP_PKEY_get0/1_EC_KEY which fails in OpenSSL 3.x.
+        if let oldGroup = self.mappedECGroup {
+            EC_GROUP_free(oldGroup)
+        }
+        self.mappedECGroup = EC_GROUP_dup(group)
+
+        guard EC_KEY_set_group(ephemeral_key, group) == 1,
               EVP_PKEY_set1_EC_KEY(ephemeralParams, ephemeral_key) == 1 else {
             EVP_PKEY_free( ephemeralParams )
             throw PACEHandlerError.ECDHKeyAgreementError( "Unable to configure new ephemeral params" )
